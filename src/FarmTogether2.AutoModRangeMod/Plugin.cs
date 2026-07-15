@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
@@ -11,32 +12,26 @@ using Logic.Farm;                      // FarmTile, FarmData
 using Logic.Definition;                // FarmItemDefinition
 using UnityEngine;                     // Time
 
-// FarmTogether2.AutoModRangeMod — widen the auto-tractor's work swath.
+// FarmTogether2.AutoModRangeMod — widen tractor work and preview swaths.
 // ==============================================================================
 // WHAT IT DOES
-//   Farm Together 2's auto-tractor is a player-steered, forward-driving vehicle: each frame
-//   LocalPlayer.Update (State==AutoTractor) -> UpdateTiles() -> LocalPlayer.UpdateFarmTiles(workableTiles)
-//   rebuilds a small "footprint" of tiles to work (vanilla = a 1-tile-wide line) and the game's own
-//   per-tile work loop works each of them. This mod postfixes UpdateFarmTiles and, while auto-tractoring,
-//   adds the nearby tiles (out to `AutoModeRange`) to that list, so the tractor works a wider square swath
-//   around the vehicle.
-//
-// HOW THE TARGET WAS FOUND (the hard part): the auto-tractor does NOT use View.SimpleCellPaths.GetNextTile
-//   (that is pond/animal critter wandering) nor Logic.TrainController (the cosmetic train). It was pinned
-//   down by runtime read-only probes — UpdateFarmTiles is the method that actually fires every auto frame.
+//   The game rebuilds a small tractor footprint before previewing or starting work. This mod adds nearby
+//   compatible tiles out to `AutoModeRange`. It covers automatic tractor work and the preview and work lists
+//   used while the player drives a tractor manually.
 //
 // SAFETY
-//   * Only acts while player.State == AutoTractor (no effect on manual work, ponds, anything else).
+//   * Only acts during automatic tractor work or while the player is driving a vehicle. On-foot work is left
+//     unchanged.
 //   * Skips recycle passes (never widens a destructive operation).
 //   * Tile/action gates: preview/update paths may include mixed farmable states so the swath stays visually
 //     consistent, but StartWorking filters by the real WorkType before execution (for example crop planting
 //     keeps only empty Plow tiles). Roads/buildings/water stay excluded; animal fields remain workable.
-//   * Respects fences as hard barriers: a tile is added only when BOTH straight L-routes from its source
-//     footprint tile (row-then-column AND column-then-row) are fence-free (FarmData.HasFence). Requiring
+//   * Respects fences as hard barriers: a tile is added only when BOTH straight L-routes from the tractor's
+//     centre tile (row-then-column AND column-then-row) are fence-free (FarmData.HasFence). Requiring
 //     both routes stops the swath from leaking diagonally AROUND the open END of a fence — a plain
 //     connectivity flood-fill would walk past a wall's endpoint and re-enter the far side.
-//   * Touches no money/fuel/anti-cheat path; AutoModeRange is clamped; range 0 (or Enabled=false) is a true
-//     no-op (the postfix returns before doing anything → behaviour is byte-identical to vanilla).
+//   * Touches no money/fuel/anti-cheat path. AutoModeRange is clamped; range 0 or Enabled=false returns
+//     without changing the work list.
 //   * Also patches StartWorking(List<FarmTile>) as a final catch-all, because the post-harvest auto-continue
 //     path can reach the actual work start with a freshly-built vanilla-sized list.
 
@@ -60,16 +55,74 @@ namespace FarmTogether2.AutoModRangeMod
         internal const int MaxRange = 4;   // 4 = 9x9; keeps per-frame work bounded
 
         private readonly Harmony _harmony = new Harmony(MyPluginInfo.PLUGIN_GUID);
+        private static readonly SingleInstanceLease<Plugin> InstanceLease = new SingleInstanceLease<Plugin>();
+        private MethodBase[] _resolvedTargets = Array.Empty<MethodBase>();
+        private HotkeyBehaviour? _hotkeyBehaviour;
 
-        private static float _lastLog = -999f;
         private const float RecentFieldTileTtlSeconds = 45f;
-        private static readonly Dictionary<int, float> _recentFieldTiles = new Dictionary<int, float>();
-        private static float _lastRecentFieldPrune = -999f;
+        private static readonly RuntimePatchActivation<MethodBase> PatchActivation = new RuntimePatchActivation<MethodBase>();
+        private static readonly IntervalGate SwathSuccessLogGate = new IntervalGate();
+        private static readonly IntervalGate SwathErrorLogGate = new IntervalGate();
+        private static readonly IntervalGate RecentCacheErrorLogGate = new IntervalGate();
+        private static readonly CompatibilityFailurePolicy WorkStateFailures = new CompatibilityFailurePolicy();
+        private static readonly CompatibilityFailurePolicy TileCompatibilityFailures = new CompatibilityFailurePolicy();
+        private static readonly FarmScopedRecentTileCache RecentFieldTiles =
+            new FarmScopedRecentTileCache(RecentFieldTileTtlSeconds, 5f);
         // Border enum: Top=0 (edge toward +Y), Right=1 (+X), Bottom=2 (-Y), Left=3 (-X).
 
         public override void Load()
         {
-            Log = base.Log;
+            ManualLogSource instanceLog = base.Log;
+            if (!InstanceLease.TryAcquire(this))
+            {
+                instanceLog.LogError("[autorange] A plugin instance already owns the runtime; duplicate Load was rejected before state changes.");
+                return;
+            }
+
+            Log = instanceLog;
+            try
+            {
+                LoadOwnedInstance();
+            }
+            catch (Exception failure)
+            {
+                FailUnexpectedLoad(failure);
+            }
+        }
+
+        private void LoadOwnedInstance()
+        {
+            PatchActivation.Deactivate();
+            RecentFieldTiles.Clear();
+
+            RuntimeCompatibilityResult compatibility;
+            try
+            {
+                compatibility = RuntimeCompatibility.VerifyCurrentGame(
+                    Paths.GameRootPath,
+                    Paths.GameDataPath);
+            }
+            catch (Exception failure)
+            {
+                Log.LogError(
+                    $"[autorange] Plugin disabled before Harmony activation: runtime fingerprint check failed: " +
+                    $"{failure.GetType().Name}: {failure.Message}. Runtime callbacks remain inactive; " +
+                    "no Harmony cleanup or patches were attempted.");
+                InstanceLease.Release(this);
+                return;
+            }
+
+            if (!compatibility.IsCompatible)
+            {
+                Log.LogError(
+                    $"[autorange] Plugin disabled before Harmony activation: {compatibility.Message}. " +
+                    $"Expected Steam build {RuntimeCompatibility.SupportedSteamBuild}. Runtime callbacks remain inactive; " +
+                    "no Harmony cleanup or patches were attempted.");
+                InstanceLease.Release(this);
+                return;
+            }
+
+            Log.LogInfo($"[autorange] Runtime compatibility check passed: {compatibility.Message}.");
             Enabled = Config.Bind("General", "Enabled", true,
                 "Master switch for the wider auto-tractor swath.");
             AutoModeRange = Config.Bind("Range", "AutoModeRange", 1,
@@ -94,83 +147,392 @@ namespace FarmTogether2.AutoModRangeMod
 
             AutoModeRange.Value = ClampRange(AutoModeRange.Value);
 
-            Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_NAME} v{MyPluginInfo.PLUGIN_VERSION} loaded! " +
-                        $"Auto-tractor swath: Enabled={Enabled.Value}, range={AutoModeRange.Value} ({RangeDesc(AutoModeRange.Value)}). " +
-                        $"Keys: Toggle={ToggleKey.Value}, RangeUp={RangeUpKey.Value}, RangeDown={RangeDownKey.Value}.");
+            if (!TryActivateRuntimePatches())
+            {
+                if (_resolvedTargets.Length == 0)
+                    InstanceLease.Release(this);
+                return;
+            }
 
-            PatchPostfix(typeof(LocalPlayer), "UpdateFarmTiles", typeof(UpdateFarmTiles_Patch), nameof(UpdateFarmTiles_Patch.Postfix));
-            PatchPrefix(typeof(LocalPlayer), "ReDoAutoTractor", typeof(ReDoAutoTractor_Patch), nameof(ReDoAutoTractor_Patch.Prefix));
-            PatchPrefix(
-                typeof(LocalPlayer),
-                "StartWorking",
-                new[] { typeof(WorkType), typeof(Il2CppSystem.Collections.Generic.List<FarmTile>), typeof(FarmItemDefinition) },
-                typeof(StartWorking_Patch),
-                nameof(StartWorking_Patch.PrefixList));
-            PatchPrefix(
-                typeof(LocalPlayer),
-                "StartWorking",
-                new[] { typeof(WorkType), typeof(Il2CppSystem.Collections.Generic.List<FarmTile>), typeof(int), typeof(FarmItemDefinition) },
-                typeof(StartWorking_Patch),
-                nameof(StartWorking_Patch.PrefixListWithRotation));
-            PatchPrefixByTypeName("SelectedTilesTractorWork", "Apply", typeof(SelectedTilesTractorWork_Patch), nameof(SelectedTilesTractorWork_Patch.Prefix));
-            PatchPrefixByTypeName("SelectedTilesTractorWork", "Check", typeof(SelectedTilesTractorWork_Patch), nameof(SelectedTilesTractorWork_Patch.Prefix));
-
-            AddComponent<HotkeyBehaviour>();
+            try
+            {
+                _hotkeyBehaviour = AddComponent<HotkeyBehaviour>();
+                _hotkeyBehaviour.enabled = true;
+                Log.LogInfo($"Plugin {MyPluginInfo.PLUGIN_NAME} v{MyPluginInfo.PLUGIN_VERSION} loaded! " +
+                            $"Auto-tractor swath: Enabled={Enabled.Value}, range={AutoModeRange.Value} ({RangeDesc(AutoModeRange.Value)}). " +
+                            $"Keys: Toggle={ToggleKey.Value}, RangeUp={RangeUpKey.Value}, RangeDown={RangeDownKey.Value}.");
+            }
+            catch (Exception failure)
+            {
+                PatchActivation.Deactivate();
+                RecentFieldTiles.Clear();
+                bool componentClean = DestroyHotkeyComponent();
+                PatchCleanupResult<MethodBase> cleanup = CleanupResolvedPatches(out int targetCount);
+                Log.LogError(
+                    $"[autorange] Hotkey component creation failed; runtime callbacks were disabled: " +
+                    $"{failure.GetType().Name}: {failure.Message}.");
+                LogCleanupResult("component-creation cleanup", targetCount, cleanup);
+                if (componentClean && cleanup.IsClean)
+                    InstanceLease.Release(this);
+            }
         }
+
+        public override bool Unload()
+        {
+            if (!InstanceLease.IsOwnedBy(this)) return true;
+
+            PatchActivation.Deactivate();
+            RecentFieldTiles.Clear();
+
+            bool componentClean = DestroyHotkeyComponent();
+            PatchCleanupResult<MethodBase> cleanup = CleanupResolvedPatches(out int targetCount);
+            if (!cleanup.IsClean)
+                LogCleanupResult("plugin-unload cleanup", targetCount, cleanup);
+            bool clean = componentClean && cleanup.IsClean;
+            if (clean)
+                InstanceLease.Release(this);
+            return clean;
+        }
+
+        internal static bool RuntimeActive => PatchActivation.IsActive;
 
         internal static int ClampRange(int v) => v < MinRange ? MinRange : (v > MaxRange ? MaxRange : v);
 
         // Human-readable size for the popup/log: range 1 -> "3x3", range 2 -> "5x5", range 0 -> vanilla.
         internal static string RangeDesc(int r) => r <= 0 ? "off / vanilla" : $"{2 * r + 1}x{2 * r + 1}";
 
-        private void PatchPostfix(Type targetType, string name, Type patchType, string postfixName)
+        private bool TryActivateRuntimePatches()
         {
-            try
+            var resolved = new List<ResolvedPatch>();
+            var cleanupTargets = new List<MethodBase>();
+            var resolutionFailures = new List<string>();
+
+            ResolvePatch(
+                "LocalPlayer.UpdateFarmTiles postfix",
+                () => AccessTools.Method(typeof(LocalPlayer), "UpdateFarmTiles"),
+                typeof(UpdateFarmTiles_Patch),
+                nameof(UpdateFarmTiles_Patch.Postfix),
+                PatchKind.Postfix,
+                resolved,
+                cleanupTargets,
+                resolutionFailures);
+            ResolvePatch(
+                "LocalPlayer.ReDoAutoTractor prefix",
+                () => AccessTools.Method(typeof(LocalPlayer), "ReDoAutoTractor"),
+                typeof(ReDoAutoTractor_Patch),
+                nameof(ReDoAutoTractor_Patch.Prefix),
+                PatchKind.Prefix,
+                resolved,
+                cleanupTargets,
+                resolutionFailures);
+            ResolvePatch(
+                "LocalPlayer.StartWorking(list) prefix",
+                () => AccessTools.Method(
+                    typeof(LocalPlayer),
+                    "StartWorking",
+                    new[] { typeof(WorkType), typeof(Il2CppSystem.Collections.Generic.List<FarmTile>), typeof(FarmItemDefinition) }),
+                typeof(StartWorking_Patch),
+                nameof(StartWorking_Patch.PrefixList),
+                PatchKind.Prefix,
+                resolved,
+                cleanupTargets,
+                resolutionFailures);
+            ResolvePatch(
+                "LocalPlayer.StartWorking(list, rotation) prefix",
+                () => AccessTools.Method(
+                    typeof(LocalPlayer),
+                    "StartWorking",
+                    new[] { typeof(WorkType), typeof(Il2CppSystem.Collections.Generic.List<FarmTile>), typeof(int), typeof(FarmItemDefinition) }),
+                typeof(StartWorking_Patch),
+                nameof(StartWorking_Patch.PrefixListWithRotation),
+                PatchKind.Prefix,
+                resolved,
+                cleanupTargets,
+                resolutionFailures);
+            ResolvePatch(
+                "FarmData.ClearCurrentFarm postfix",
+                () => AccessTools.Method(typeof(FarmData), nameof(FarmData.ClearCurrentFarm), Type.EmptyTypes),
+                typeof(ClearCurrentFarm_Patch),
+                nameof(ClearCurrentFarm_Patch.Postfix),
+                PatchKind.Postfix,
+                resolved,
+                cleanupTargets,
+                resolutionFailures);
+            ResolvePatch(
+                "SelectedTilesTractorWork.Apply prefix",
+                () => ResolveMethodByTypeName("SelectedTilesTractorWork", "Apply"),
+                typeof(SelectedTilesTractorWork_Patch),
+                nameof(SelectedTilesTractorWork_Patch.ApplyPrefix),
+                PatchKind.Prefix,
+                resolved,
+                cleanupTargets,
+                resolutionFailures);
+            ResolvePatch(
+                "SelectedTilesTractorWork.Check prefix",
+                () => ResolveMethodByTypeName("SelectedTilesTractorWork", "Check"),
+                typeof(SelectedTilesTractorWork_Patch),
+                nameof(SelectedTilesTractorWork_Patch.CheckPrefix),
+                PatchKind.Prefix,
+                resolved,
+                cleanupTargets,
+                resolutionFailures);
+
+            _resolvedTargets = cleanupTargets.ToArray();
+
+            if (resolutionFailures.Count > 0)
             {
-                MethodInfo? target = AccessTools.Method(targetType, name);
-                if (target == null) { Log.LogError($"[autorange] {targetType.Name}.{name} not found. NOT patched."); return; }
-                _harmony.Patch(target, postfix: new HarmonyMethod(AccessTools.Method(patchType, postfixName)!));
-                Log.LogInfo($"[autorange] Postfix applied to {targetType.Name}.{name}.");
+                PatchCleanupResult<MethodBase> cleanup = PatchOwnerCleanup.Cleanup(
+                    cleanupTargets,
+                    RemoveHarmonyOwner,
+                    HasHarmonyOwner);
+                Log.LogError("[autorange] Patch resolution failed before any patch was applied. Runtime callbacks remain inactive.");
+                for (int i = 0; i < resolutionFailures.Count; i++)
+                    Log.LogError($"[autorange] Resolution failure: {resolutionFailures[i]}");
+                LogCleanupResult("resolution-failure cleanup", cleanupTargets.Count, cleanup);
+                if (cleanup.IsClean)
+                    _resolvedTargets = Array.Empty<MethodBase>();
+                return false;
             }
-            catch (Exception e) { Log.LogError($"[autorange] Failed to patch {targetType.Name}.{name}: {e}"); }
+
+            var steps = new Action[resolved.Count];
+            var targets = new MethodBase[resolved.Count];
+            for (int i = 0; i < resolved.Count; i++)
+            {
+                ResolvedPatch patch = resolved[i];
+                steps[i] = () => ApplyResolvedPatch(patch);
+                targets[i] = patch.Target;
+            }
+
+            PatchActivationResult<MethodBase> result = PatchActivation.TryActivate(
+                steps,
+                targets,
+                RemoveHarmonyOwner,
+                HasHarmonyOwner);
+            if (!result.IsActive)
+            {
+                LogActivationFailure(result, targets.Length);
+                if (result.Cleanup.IsClean)
+                    _resolvedTargets = Array.Empty<MethodBase>();
+                return false;
+            }
+
+            for (int i = 0; i < resolved.Count; i++)
+                Log.LogInfo($"[autorange] Verified Harmony owner for {resolved[i].Label}.");
+            return true;
         }
 
-        private void PatchPrefix(Type targetType, string name, Type patchType, string prefixName)
+        private PatchCleanupResult<MethodBase> CleanupResolvedPatches(out int targetCount)
         {
-            try
-            {
-                MethodInfo? target = AccessTools.Method(targetType, name);
-                if (target == null) { Log.LogError($"[autorange] {targetType.Name}.{name} not found. NOT patched."); return; }
-                _harmony.Patch(target, prefix: new HarmonyMethod(AccessTools.Method(patchType, prefixName)!));
-                Log.LogInfo($"[autorange] Prefix applied to {targetType.Name}.{name}.");
-            }
-            catch (Exception e) { Log.LogError($"[autorange] Failed to patch {targetType.Name}.{name}: {e}"); }
+            PatchActivation.Deactivate();
+            MethodBase[] targets = _resolvedTargets;
+            targetCount = targets.Length;
+            PatchCleanupResult<MethodBase> cleanup = PatchOwnerCleanup.Cleanup(
+                targets,
+                RemoveHarmonyOwner,
+                HasHarmonyOwner);
+            if (cleanup.IsClean)
+                _resolvedTargets = Array.Empty<MethodBase>();
+            return cleanup;
         }
 
-        private void PatchPrefix(Type targetType, string name, Type[] argumentTypes, Type patchType, string prefixName)
+        private bool DestroyHotkeyComponent()
         {
-            try
+            HotkeyBehaviour? component = _hotkeyBehaviour;
+            Exception? failure = ManagedComponentCleanup.DeactivateAndDestroy(
+                component,
+                static value => value == null,
+                static value => value.enabled = false,
+                static value => UnityEngine.Object.Destroy(value));
+            if (failure == null)
             {
-                MethodInfo? target = AccessTools.Method(targetType, name, argumentTypes);
-                if (target == null) { Log.LogError($"[autorange] {targetType.Name}.{name}({argumentTypes.Length} args) not found. NOT patched."); return; }
-                _harmony.Patch(target, prefix: new HarmonyMethod(AccessTools.Method(patchType, prefixName)!));
-                Log.LogInfo($"[autorange] Prefix applied to {targetType.Name}.{name}({argumentTypes.Length} args).");
+                _hotkeyBehaviour = null;
+                return true;
             }
-            catch (Exception e) { Log.LogError($"[autorange] Failed to patch {targetType.Name}.{name}({argumentTypes.Length} args): {e}"); }
+
+            Log.LogError(
+                $"[autorange] Hotkey component cleanup failed and can be retried: " +
+                $"{failure.GetType().Name}: {failure.Message}.");
+            return false;
         }
 
-        private void PatchPrefixByTypeName(string targetTypeName, string name, Type patchType, string prefixName)
+        private void FailUnexpectedLoad(Exception failure)
         {
+            PatchActivation.Deactivate();
+            RecentFieldTiles.Clear();
+            bool componentClean = DestroyHotkeyComponent();
+            PatchCleanupResult<MethodBase> cleanup = CleanupResolvedPatches(out int targetCount);
+            Log.LogError(
+                $"[autorange] Load failed and runtime state was disabled: " +
+                $"{failure.GetType().Name}: {failure.Message}.");
+            if (!cleanup.IsClean)
+                LogCleanupResult("unexpected-load cleanup", targetCount, cleanup);
+            if (componentClean && cleanup.IsClean)
+                InstanceLease.Release(this);
+        }
+
+        internal static void RegisterHotkeyBehaviour(HotkeyBehaviour component)
+        {
+            if (component == null) throw new ArgumentNullException(nameof(component));
+            component.enabled = false;
+            Plugin? owner = InstanceLease.GetOwner();
+            if (owner == null)
+            {
+                UnityEngine.Object.Destroy(component);
+                return;
+            }
+
+            HotkeyBehaviour? existing = owner._hotkeyBehaviour;
+            if (!ReferenceEquals(existing, null) && !ReferenceEquals(existing, component))
+            {
+                UnityEngine.Object.Destroy(component);
+                return;
+            }
+            owner._hotkeyBehaviour = component;
+        }
+
+        private static MethodInfo? ResolveMethodByTypeName(string targetTypeName, string methodName)
+        {
+            Type? targetType = AccessTools.TypeByName(targetTypeName);
+            return targetType == null ? null : AccessTools.Method(targetType, methodName);
+        }
+
+        private static void ResolvePatch(
+            string label,
+            Func<MethodInfo?> resolveTarget,
+            Type patchType,
+            string patchMethodName,
+            PatchKind kind,
+            List<ResolvedPatch> resolved,
+            List<MethodBase> cleanupTargets,
+            List<string> failures)
+        {
+            MethodInfo? target = null;
+            MethodInfo? patchMethod = null;
             try
             {
-                Type? targetType = AccessTools.TypeByName(targetTypeName);
-                if (targetType == null) { Log.LogWarning($"[autorange] {targetTypeName} not found. Preview patch skipped."); return; }
-                MethodInfo? target = AccessTools.Method(targetType, name);
-                if (target == null) { Log.LogWarning($"[autorange] {targetType.Name}.{name} not found. Preview patch skipped."); return; }
-                _harmony.Patch(target, prefix: new HarmonyMethod(AccessTools.Method(patchType, prefixName)!));
-                Log.LogInfo($"[autorange] Prefix applied to {targetType.Name}.{name}.");
+                target = resolveTarget();
+                if (target == null)
+                    failures.Add($"{label}: target MethodInfo was not found");
+                else if (!cleanupTargets.Contains(target))
+                    cleanupTargets.Add(target);
             }
-            catch (Exception e) { Log.LogWarning($"[autorange] Failed to patch {targetTypeName}.{name}: {e.Message}"); }
+            catch (Exception failure)
+            {
+                failures.Add($"{label}: target resolution threw {failure.GetType().Name}: {failure.Message}");
+            }
+
+            try
+            {
+                patchMethod = AccessTools.Method(patchType, patchMethodName);
+                if (patchMethod == null)
+                    failures.Add($"{label}: patch MethodInfo {patchType.FullName}.{patchMethodName} was not found");
+            }
+            catch (Exception failure)
+            {
+                failures.Add($"{label}: patch resolution threw {failure.GetType().Name}: {failure.Message}");
+            }
+
+            if (target != null && patchMethod != null)
+                resolved.Add(new ResolvedPatch(label, target, patchMethod, kind));
+        }
+
+        private void ApplyResolvedPatch(ResolvedPatch patch)
+        {
+            var harmonyMethod = new HarmonyMethod(patch.PatchMethod);
+            if (patch.Kind == PatchKind.Prefix)
+            {
+                _harmony.Patch(patch.Target, prefix: harmonyMethod);
+                return;
+            }
+
+            _harmony.Patch(patch.Target, postfix: harmonyMethod);
+        }
+
+        private void RemoveHarmonyOwner(MethodBase target)
+        {
+            _harmony.Unpatch(target, HarmonyPatchType.All, MyPluginInfo.PLUGIN_GUID);
+        }
+
+        private static bool HasHarmonyOwner(MethodBase target)
+        {
+            Patches? patchInfo = Harmony.GetPatchInfo(target);
+            return patchInfo != null && patchInfo.Owners.Contains(MyPluginInfo.PLUGIN_GUID);
+        }
+
+        private static void LogActivationFailure(PatchActivationResult<MethodBase> result, int targetCount)
+        {
+            string failure = result.Failure == null
+                ? "none"
+                : $"{result.Failure.GetType().Name}: {result.Failure.Message}";
+            Log.LogError(
+                $"[autorange] Harmony activation stopped during {result.Stage}; failure={failure}. " +
+                "Runtime callbacks remain inactive.");
+
+            for (int i = 0; i < result.MissingOwners.Count; i++)
+                Log.LogError($"[autorange] Owner verification missing: {DescribeTarget(result.MissingOwners[i])}.");
+            for (int i = 0; i < result.OwnershipInspectionFailures.Count; i++)
+            {
+                PatchCleanupFailure<MethodBase> inspection = result.OwnershipInspectionFailures[i];
+                Log.LogError(
+                    $"[autorange] Owner verification failed for {DescribeTarget(inspection.Target)}: " +
+                    $"{inspection.Failure.GetType().Name}: {inspection.Failure.Message}");
+            }
+
+            LogCleanupResult("activation-failure cleanup", targetCount, result.Cleanup);
+        }
+
+        private static void LogCleanupResult(
+            string context,
+            int targetCount,
+            PatchCleanupResult<MethodBase> cleanup)
+        {
+            if (cleanup.IsClean)
+            {
+                Log.LogWarning(
+                    $"[autorange] {context}: verified this plugin GUID is absent from all {targetCount} resolved targets.");
+                return;
+            }
+
+            Log.LogError(
+                $"[autorange] {context}: cleanup could not be verified; " +
+                $"residualOwners={cleanup.ResidualTargets.Count}, cleanupOrInspectionFailures={cleanup.Failures.Count}.");
+            for (int i = 0; i < cleanup.ResidualTargets.Count; i++)
+                Log.LogError($"[autorange] Residual owner may remain on {DescribeTarget(cleanup.ResidualTargets[i])}.");
+            for (int i = 0; i < cleanup.Failures.Count; i++)
+            {
+                PatchCleanupFailure<MethodBase> cleanupFailure = cleanup.Failures[i];
+                Log.LogError(
+                    $"[autorange] Cleanup/inspection failed for {DescribeTarget(cleanupFailure.Target)}: " +
+                    $"{cleanupFailure.Failure.GetType().Name}: {cleanupFailure.Failure.Message}");
+            }
+        }
+
+        private static string DescribeTarget(MethodBase target)
+        {
+            string typeName = target.DeclaringType?.FullName ?? "<unknown type>";
+            return $"{typeName}.{target.Name}";
+        }
+
+        private enum PatchKind
+        {
+            Prefix,
+            Postfix,
+        }
+
+        private readonly struct ResolvedPatch
+        {
+            internal ResolvedPatch(string label, MethodInfo target, MethodInfo patchMethod, PatchKind kind)
+            {
+                Label = label;
+                Target = target;
+                PatchMethod = patchMethod;
+                Kind = kind;
+            }
+
+            internal string Label { get; }
+            internal MethodInfo Target { get; }
+            internal MethodInfo PatchMethod { get; }
+            internal PatchKind Kind { get; }
         }
 
         internal static bool ShouldWidenWorkType(WorkType workType)
@@ -196,8 +558,10 @@ namespace FarmTogether2.AutoModRangeMod
                                         WorkType? workTypeOverride = null,
                                         string source = null)
         {
+            int originalTileCount = -1;
             try
             {
+                if (!RuntimeActive) return;
                 if (!Enabled.Value || tileList == null) return;
                 if (isRecycle) return;                                      // never widen a recycle pass
                 if (player == null) return;
@@ -215,23 +579,36 @@ namespace FarmTogether2.AutoModRangeMod
 
                 FarmData farm = FarmData.CurrentFarm;
                 if (farm == null) return;
+                long farmIdentity = farm.Pointer.ToInt64();
 
                 // The current work item/tool (selected crop/plow/etc.), via Player.WorkState.WorkItemDefinition.
                 // Used below to defer to the game's OWN per-tile compatibility rule. Guarded: null on any hiccup.
                 FarmItemDefinition workItem = workItemOverride;
                 if (workItem == null)
                 {
-                    try { var ws = player.WorkState; if (ws != null) workItem = ws.WorkItemDefinition; } catch { workItem = null; }
+                    try
+                    {
+                        var ws = player.WorkState;
+                        if (ws != null) workItem = ws.WorkItemDefinition;
+                    }
+                    catch (Exception e)
+                    {
+                        RejectCompatibilityFailure(
+                            WorkStateFailures,
+                            e,
+                            "current work item lookup failed; swath widening skipped");
+                        return;
+                    }
                 }
 
                 int baseCount = tileList.Count;
                 if (baseCount <= 0) return;
-                RememberRecentFieldTiles(tileList, baseCount);
+                originalTileCount = baseCount;
                 WorkType? effectiveWorkType = workTypeOverride;
                 string actionSource = workTypeOverride.HasValue ? "explicit" : "open";
                 InferredTileFilter inferredFilter = InferredTileFilter.None;
                 if (!effectiveWorkType.HasValue &&
-                    TryInferWorkTypeFromBaseTiles(tileList, baseCount, out WorkType inferredWorkType,
+                    TryInferWorkTypeFromBaseTiles(farmIdentity, tileList, baseCount, out WorkType inferredWorkType,
                                                   out string inferredSource, out InferredTileFilter tileFilter))
                 {
                     effectiveWorkType = inferredWorkType;
@@ -267,7 +644,12 @@ namespace FarmTogether2.AutoModRangeMod
                 // tile's state. (Matching the centre made the range collapse while plowing — centre = freshly
                 // tilled, surrounding grass rejected; the user wants the configured range on EVERY action.) Plus
                 // the game's own IsVehicleCompatible backstop on each ADDED tile.
-                var seen = new HashSet<int>();
+                SwathShape shape = BuildSwathShape(range);
+                int xRange = shape.ForwardIsX ? shape.ForwardRange : shape.SideRange;
+                int yRange = shape.ForwardIsX ? shape.SideRange : shape.ForwardRange;
+                int swathCapacity = SwathCapacity.Calculate(baseCount, xRange, yRange);
+                var seen = new HashSet<int>(swathCapacity);
+                var pendingRecentFields = new RecentTileWriteBatch(swathCapacity);
                 int minX = int.MaxValue, maxX = int.MinValue, minY = int.MaxValue, maxY = int.MinValue;
                 int sc = 0;
                 FarmTile anyBase = null;
@@ -277,6 +659,8 @@ namespace FarmTogether2.AutoModRangeMod
                     if (bt == null) continue;
                     FarmTileId bid = bt.TileId;
                     seen.Add(Key(bid._TileX, bid._TileY));
+                    if (IsCacheableRecentFieldTile(bt))
+                        pendingRecentFields.Stage(Key(bid._TileX, bid._TileY));
                     if (bid._TileX < minX) minX = bid._TileX;
                     if (bid._TileX > maxX) maxX = bid._TileX;
                     if (bid._TileY < minY) minY = bid._TileY;
@@ -285,8 +669,6 @@ namespace FarmTogether2.AutoModRangeMod
                     sc++;
                 }
                 if (sc == 0) return;
-                SwathShape shape = BuildSwathShape(range);
-
                 // Anchor on the tractor/player's current tile. Using the vanilla footprint's bounding-box centre
                 // can drift when the game supplies an asymmetric footprint (for example 6 tiles), making the same
                 // 5x5 square look too large because most of it is shifted ahead/sideways from the tractor.
@@ -320,8 +702,6 @@ namespace FarmTogether2.AutoModRangeMod
                 int added = 0;
                 int vehicleRejects = 0;
                 var hist = DebugLog.Value ? new Dictionary<string, int>() : null;   // diagnostic: neighbour composition
-                int xRange = shape.ForwardIsX ? shape.ForwardRange : shape.SideRange;
-                int yRange = shape.ForwardIsX ? shape.SideRange : shape.ForwardRange;
                 for (int dx = -xRange; dx <= xRange; dx++)
                 {
                     for (int dy = -yRange; dy <= yRange; dy++)
@@ -344,10 +724,9 @@ namespace FarmTogether2.AutoModRangeMod
                             string hk = $"{nt.TileState}/{nt.FloorType}/{(nt.IsEmptyContents ? "E" : "C")}";
                             hist.TryGetValue(hk, out int hc); hist[hk] = hc + 1;
                         }
-                        RememberRecentFieldTile(nt);
                         if (!IsWorkableState(nt.TileState)) continue;        // buildings/water/roads excluded
                         if (effectiveWorkType.HasValue &&
-                            !IsActionCandidate(nt, effectiveWorkType.Value, workItem, inferredFilter))
+                            !IsActionCandidate(farmIdentity, nt, effectiveWorkType.Value, workItem, inferredFilter))
                         {
                             actionRejects++;
                             continue;
@@ -368,37 +747,88 @@ namespace FarmTogether2.AutoModRangeMod
                         {
                             bool compat;
                             try { compat = centerTile.IsVehicleCompatible(nt, workItem, forMoveOrRecycle, extendedCompat); }
-                            catch { compat = true; }
+                            catch (Exception e)
+                            {
+                                FarmTileId rejectedId = nt.TileId;
+                                compat = RejectCompatibilityFailure(
+                                    TileCompatibilityFailures,
+                                    e,
+                                    $"vehicle compatibility check failed at {rejectedId._TileX},{rejectedId._TileY}; tile rejected");
+                            }
                             if (!compat) { vehicleRejects++; continue; }
                         }
 
                         tileList.Add(nt);
                         seen.Add(nkey);
+                        if (IsCacheableRecentFieldTile(nt))
+                            pendingRecentFields.Stage(nkey);
                         added++;
                     }
                 }
 
-                if (DebugLog.Value && Time.realtimeSinceStartup - _lastLog > 0.5f)
+                if (DebugLog.Value && SwathSuccessLogGate.ShouldPass(Time.realtimeSinceStartup, 0.5f))
                 {
-                    _lastLog = Time.realtimeSinceStartup;
                     string h = "";
                     if (hist != null) foreach (var kv in hist) h += kv.Key + ":" + kv.Value + " ";
                     string src = string.IsNullOrEmpty(source) ? "?" : source;
                     string work = effectiveWorkType.HasValue ? effectiveWorkType.Value.ToString() : "-";
                     Log.LogInfo($"[autorange] {src} swath: work={work}/{actionSource} filter={inferredFilter} base={baseCount} center={centerState}/{centerTile.FloorType}@{cx},{cy}/{centerSource} +added={added} (actionReject={actionRejects}, vehReject={vehicleRejects}) -> worked={tileList.Count} range={range} shape={shape.Description} | nbrs[ {h}]");
                 }
+
+                if (pendingRecentFields.Count > 0)
+                {
+                    try
+                    {
+                        pendingRecentFields.CommitTo(RecentFieldTiles, farmIdentity, Time.realtimeSinceStartup);
+                    }
+                    catch (Exception cacheFailure)
+                    {
+                        if (RecentCacheErrorLogGate.ShouldPass(Time.realtimeSinceStartup, 5f))
+                        {
+                            Log.LogWarning(
+                                $"[autorange] Recent-field cache update failed after the swath succeeded: " +
+                                $"{cacheFailure.GetType().Name}: {cacheFailure.Message}");
+                        }
+                    }
+                }
             }
             catch (Exception e)
             {
-                if (Time.realtimeSinceStartup - _lastLog > 5f)
+                Exception failure = e;
+                if (originalTileCount >= 0 && tileList != null)
                 {
-                    _lastLog = Time.realtimeSinceStartup;
-                    Log.LogWarning($"[autorange] WidenSwath failed (vanilla swath kept): {e.GetType().Name}: {e.Message}");
+                    failure = AppendOnlyTransaction.RollbackOrCombine(
+                        e,
+                        originalTileCount,
+                        () => tileList.Count,
+                        index => tileList.RemoveAt(index));
+                }
+
+                if (SwathErrorLogGate.ShouldPass(Time.realtimeSinceStartup, 5f))
+                {
+                    string rollbackState = ReferenceEquals(failure, e)
+                        ? "appended tiles rolled back; vanilla swath restored"
+                        : "rollback also failed; work list may be partially widened";
+                    Log.LogWarning($"[autorange] WidenSwath failed ({rollbackState}): {failure}");
                 }
             }
         }
 
         private static int Key(short x, short y) => ((x & 0xFFFF) << 16) | (y & 0xFFFF);
+
+        private static bool RejectCompatibilityFailure(
+            CompatibilityFailurePolicy policy,
+            Exception failure,
+            string context)
+        {
+            bool result = policy.RejectAfterException(
+                Time.realtimeSinceStartup,
+                warningIntervalSeconds: 5f,
+                out bool shouldWarn);
+            if (shouldWarn)
+                Log.LogWarning($"[autorange] {context}: {failure.GetType().Name}: {failure.Message}");
+            return result;
+        }
 
         private readonly struct SwathShape
         {
@@ -479,7 +909,8 @@ namespace FarmTogether2.AutoModRangeMod
             return Math.Abs(forward) <= shape.ForwardRange && Math.Abs(side) <= shape.SideRange;
         }
 
-        private static bool TryInferWorkTypeFromBaseTiles(Il2CppSystem.Collections.Generic.List<FarmTile> tileList,
+        private static bool TryInferWorkTypeFromBaseTiles(long farmIdentity,
+                                                          Il2CppSystem.Collections.Generic.List<FarmTile> tileList,
                                                           int baseCount,
                                                           out WorkType workType,
                                                           out string source,
@@ -497,7 +928,7 @@ namespace FarmTogether2.AutoModRangeMod
                 FarmTile tile = tileList[i];
                 if (IsContentWorkTile(tile)) contentTiles++;
                 if (IsEmptyFieldTile(tile)) emptyFieldTiles++;
-                if (IsRecentEmptyFieldTile(tile)) recentEmptyFieldTiles++;
+                if (IsRecentEmptyFieldTile(farmIdentity, tile)) recentEmptyFieldTiles++;
             }
 
             if (contentTiles > 0)
@@ -531,32 +962,17 @@ namespace FarmTogether2.AutoModRangeMod
                    (tile.TileState == FarmTileState.Plow || tile.TileState == FarmTileState.Gravel);
         }
 
-        private static bool IsFieldFamilyTile(FarmTile tile)
+        private static bool IsFieldFamilyTile(long farmIdentity, FarmTile tile)
         {
-            return IsContentWorkTile(tile) || IsEmptyFieldTile(tile) || IsRecentEmptyFieldTile(tile);
+            return IsContentWorkTile(tile) || IsEmptyFieldTile(tile) || IsRecentEmptyFieldTile(farmIdentity, tile);
         }
 
-        private static bool IsRecentEmptyFieldTile(FarmTile tile)
+        private static bool IsRecentEmptyFieldTile(long farmIdentity, FarmTile tile)
         {
             return tile != null &&
                    tile.IsEmptyContents &&
                    tile.TileState == FarmTileState.Empty &&
-                   IsRecentlyFieldTile(tile);
-        }
-
-        private static void RememberRecentFieldTiles(Il2CppSystem.Collections.Generic.List<FarmTile> tileList, int count)
-        {
-            int n = Math.Min(count, tileList.Count);
-            for (int i = 0; i < n; i++) RememberRecentFieldTile(tileList[i]);
-        }
-
-        private static void RememberRecentFieldTile(FarmTile tile)
-        {
-            if (!IsCacheableRecentFieldTile(tile)) return;
-            float now = Time.realtimeSinceStartup;
-            PruneRecentFieldCache(now);
-            FarmTileId id = tile.TileId;
-            _recentFieldTiles[Key(id._TileX, id._TileY)] = now;
+                   IsRecentlyFieldTile(farmIdentity, tile);
         }
 
         private static bool IsCacheableRecentFieldTile(FarmTile tile)
@@ -564,31 +980,11 @@ namespace FarmTogether2.AutoModRangeMod
             return IsContentWorkTile(tile) || IsEmptyFieldTile(tile);
         }
 
-        private static bool IsRecentlyFieldTile(FarmTile tile)
+        private static bool IsRecentlyFieldTile(long farmIdentity, FarmTile tile)
         {
             FarmTileId id = tile.TileId;
             int key = Key(id._TileX, id._TileY);
-            if (!_recentFieldTiles.TryGetValue(key, out float seenAt)) return false;
-
-            float now = Time.realtimeSinceStartup;
-            if (now - seenAt <= RecentFieldTileTtlSeconds) return true;
-
-            _recentFieldTiles.Remove(key);
-            return false;
-        }
-
-        private static void PruneRecentFieldCache(float now)
-        {
-            if (now - _lastRecentFieldPrune < 5f) return;
-            _lastRecentFieldPrune = now;
-            if (_recentFieldTiles.Count == 0) return;
-
-            var expired = new List<int>();
-            foreach (var kv in _recentFieldTiles)
-            {
-                if (now - kv.Value > RecentFieldTileTtlSeconds) expired.Add(kv.Key);
-            }
-            for (int i = 0; i < expired.Count; i++) _recentFieldTiles.Remove(expired[i]);
+            return RecentFieldTiles.IsRecent(farmIdentity, key, Time.realtimeSinceStartup);
         }
 
         internal static void RetargetAutoTractorContinuation(LocalPlayer player,
@@ -598,14 +994,16 @@ namespace FarmTogether2.AutoModRangeMod
         {
             try
             {
+                if (!RuntimeActive) return;
                 if (!Enabled.Value || player == null || tileList == null || tileList.Count <= 0) return;
 
                 FarmData farm = FarmData.CurrentFarm;
                 if (farm == null) return;
+                long farmIdentity = farm.Pointer.ToInt64();
 
                 FarmTile currentTarget = null;
                 if (tileId.IsValid) currentTarget = farm.GetTile(tileId);
-                if (IsAutoContinueTargetTile(currentTarget)) return;
+                if (IsAutoContinueTargetTile(farmIdentity, currentTarget)) return;
 
                 short cx = 0, cy = 0;
                 if (!TryGetPlayerCenterTile(player, farm, out cx, out cy, out _))
@@ -622,7 +1020,7 @@ namespace FarmTogether2.AutoModRangeMod
                 for (int i = 0; i < tileList.Count; i++)
                 {
                     FarmTile tile = tileList[i];
-                    if (!IsAutoContinueTargetTile(tile)) continue;
+                    if (!IsAutoContinueTargetTile(farmIdentity, tile)) continue;
 
                     FarmTileId id = tile.TileId;
                     int distance = Math.Abs(id._TileX - cx) + Math.Abs(id._TileY - cy);
@@ -648,24 +1046,29 @@ namespace FarmTogether2.AutoModRangeMod
             }
         }
 
-        private static bool IsAutoContinueTargetTile(FarmTile tile)
+        internal static void ClearRecentFieldTiles()
+        {
+            RecentFieldTiles.Clear();
+        }
+
+        private static bool IsAutoContinueTargetTile(long farmIdentity, FarmTile tile)
         {
             return tile != null &&
                    tile.IsEmptyContents &&
-                   (IsEmptyFieldTile(tile) || IsRecentEmptyFieldTile(tile));
+                   (IsEmptyFieldTile(tile) || IsRecentEmptyFieldTile(farmIdentity, tile));
         }
 
         // (Former PruneExistingTiles / RemoveActionInvalidTiles removed: they deleted vanilla base tiles
         //  that fell outside the player-centred square, dropping the auto-tractor's forward footprint and
         //  shifting the swath backward. WidenSwath now keeps every base tile and only ADDS neighbours.)
 
-        private static bool IsActionCandidate(FarmTile tile, WorkType workType, FarmItemDefinition workItem,
+        private static bool IsActionCandidate(long farmIdentity, FarmTile tile, WorkType workType, FarmItemDefinition workItem,
                                               InferredTileFilter inferredFilter)
         {
             if (inferredFilter == InferredTileFilter.ContentOrField ||
                 inferredFilter == InferredTileFilter.FieldOnly)
             {
-                return IsFieldFamilyTile(tile);
+                return IsFieldFamilyTile(farmIdentity, tile);
             }
 
             return IsActionCandidate(tile, workType, workItem);
@@ -734,8 +1137,8 @@ namespace FarmTogether2.AutoModRangeMod
         private static bool HRun(FarmData farm, int x0, int y, int dx, bool checkBarrier, bool checkFence)
         {
             int step = dx > 0 ? 1 : -1;
-            Border fwd  = dx > 0 ? Border.Right : Border.Left;
-            Border back = dx > 0 ? Border.Left  : Border.Right;
+            Border fwd = dx > 0 ? Border.Right : Border.Left;
+            Border back = dx > 0 ? Border.Left : Border.Right;
             for (int i = 0; i != dx; i += step)
             {
                 var c = new FarmTileId((short)(x0 + i), (short)y);
@@ -751,7 +1154,7 @@ namespace FarmTogether2.AutoModRangeMod
         private static bool VRun(FarmData farm, int x, int y0, int dy, bool checkBarrier, bool checkFence)
         {
             int step = dy > 0 ? 1 : -1;
-            Border fwd  = dy > 0 ? Border.Top    : Border.Bottom;
+            Border fwd = dy > 0 ? Border.Top : Border.Bottom;
             Border back = dy > 0 ? Border.Bottom : Border.Top;
             for (int i = 0; i != dy; i += step)
             {
@@ -788,6 +1191,7 @@ namespace FarmTogether2.AutoModRangeMod
         internal static void Postfix(LocalPlayer __instance, Il2CppSystem.Collections.Generic.List<FarmTile> __0,
                                      bool __1, bool __2, bool __3)
         {
+            if (!Plugin.RuntimeActive) return;
             Plugin.WidenSwath(__instance, __0, __1, __2, __3, null, null, nameof(UpdateFarmTiles_Patch));
         }
     }
@@ -797,6 +1201,7 @@ namespace FarmTogether2.AutoModRangeMod
         internal static void Prefix(LocalPlayer __instance, ref FarmTileId __0,
                                     Il2CppSystem.Collections.Generic.List<FarmTile> __1)
         {
+            if (!Plugin.RuntimeActive) return;
             // The auto-tractor reuses the just-finished work list after harvest to trigger the next action.
             // That list bypasses UpdateFarmTiles, so widen it here before FarmContextualAction consumes it.
             Plugin.WidenSwath(__instance, __1, false, false, false, null, null, nameof(ReDoAutoTractor_Patch));
@@ -810,6 +1215,7 @@ namespace FarmTogether2.AutoModRangeMod
                                         Il2CppSystem.Collections.Generic.List<FarmTile> __1,
                                         FarmItemDefinition __2)
         {
+            if (!Plugin.RuntimeActive) return;
             // Final catch-all for paths that rebuild a vanilla work list after UpdateFarmTiles,
             // notably post-harvest auto-continue on empty plowed ground.
             Widen(__instance, __0, __1, __2, "StartWorking:list");
@@ -819,6 +1225,7 @@ namespace FarmTogether2.AutoModRangeMod
                                                     Il2CppSystem.Collections.Generic.List<FarmTile> __1,
                                                     int __2, FarmItemDefinition __3)
         {
+            if (!Plugin.RuntimeActive) return;
             // Same catch-all for the rotation-bearing overload used by most tractor work.
             Widen(__instance, __0, __1, __3, "StartWorking:list+rotation");
         }
@@ -827,6 +1234,7 @@ namespace FarmTogether2.AutoModRangeMod
                                   Il2CppSystem.Collections.Generic.List<FarmTile> tiles,
                                   FarmItemDefinition definition, string source)
         {
+            if (!Plugin.RuntimeActive) return;
             if (!Plugin.ShouldWidenWorkType(workType)) return;
             Plugin.WidenSwath(player, tiles, false, false, false, definition, workType, source);
         }
@@ -834,10 +1242,40 @@ namespace FarmTogether2.AutoModRangeMod
 
     internal static class SelectedTilesTractorWork_Patch
     {
-        internal static void Prefix(LocalPlayer __1)
+        internal static void ApplyPrefix(LocalPlayer __1)
         {
-            if (__1 == null) return;
-            Plugin.WidenSwath(__1, __1.ContextualTiles, false, false, false, null, null, nameof(SelectedTilesTractorWork_Patch));
+            if (!Plugin.RuntimeActive) return;
+            Widen(__1, nameof(ApplyPrefix));
+        }
+
+        internal static void CheckPrefix(LocalPlayer __1)
+        {
+            if (!Plugin.RuntimeActive) return;
+            Widen(__1, nameof(CheckPrefix));
+        }
+
+        private static void Widen(LocalPlayer player, string source)
+        {
+            if (player == null) return;
+            try
+            {
+                Plugin.WidenSwath(player, player.ContextualTiles, false, false, false, null, null, source);
+            }
+            catch (Exception error)
+            {
+                Plugin.Log.LogWarning(
+                    $"[autorange] {source} ContextualTiles lookup failed; preview widening skipped: " +
+                    $"{error.GetType().Name}: {error.Message}");
+            }
+        }
+    }
+
+    internal static class ClearCurrentFarm_Patch
+    {
+        internal static void Postfix()
+        {
+            if (!Plugin.RuntimeActive) return;
+            Plugin.ClearRecentFieldTiles();
         }
     }
 
@@ -855,15 +1293,21 @@ namespace FarmTogether2.AutoModRangeMod
         // frame and warns once (matches QoLMod / FarmhandSpeedMod / AutoSellMod).
         private static bool _guiUnsupported;
 
+        private void Awake()
+        {
+            Plugin.RegisterHotkeyBehaviour(this);
+        }
+
         private void Update()
         {
+            if (!Plugin.RuntimeActive) return;
             if (Input.GetKeyDown(Plugin.ToggleKey.Value))
             {
                 bool now = !Plugin.Enabled.Value;
                 Plugin.Enabled.Value = now;
                 Popup(now ? $"Auto-Range: ON  ({Plugin.RangeDesc(Plugin.AutoModeRange.Value)})" : "Auto-Range: OFF");
             }
-            if (Input.GetKeyDown(Plugin.RangeUpKey.Value))   AdjustRange(+1);
+            if (Input.GetKeyDown(Plugin.RangeUpKey.Value)) AdjustRange(+1);
             if (Input.GetKeyDown(Plugin.RangeDownKey.Value)) AdjustRange(-1);
         }
 
@@ -884,6 +1328,7 @@ namespace FarmTogether2.AutoModRangeMod
 
         private void OnGUI()
         {
+            if (!Plugin.RuntimeActive) return;
             if (!Plugin.ShowPopup.Value) return;
             if (Time.realtimeSinceStartup > _popupUntil) return;
             if (_guiUnsupported) return;
