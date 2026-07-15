@@ -62,8 +62,8 @@ foreach ($pattern in $required) {
 }
 
 $compatibilityContracts = @(
-    'SupportedSteamBuild = "23821227"',
-    'b2abb55931959cf78bcda22a606359b3344cd952aba05de69df1fd7cbada6e6b',
+    'SupportedSteamBuild = "24069957"',
+    '72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309',
     'b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d',
     'Path\.Combine\(gameRootPath, "GameAssembly\.dll"\)',
     'Path\.Combine\(gameDataPath, "il2cpp_data", "Metadata", "global-metadata\.dat"\)',
@@ -289,7 +289,7 @@ if ($benchmark -notmatch 'baseline HashSet without preallocation' -or
     throw 'Benchmark labels must call the old unallocated strategy baseline and the pre-sized implementation current.'
 }
 
-$gameAssemblyHash = 'b2abb55931959cf78bcda22a606359b3344cd952aba05de69df1fd7cbada6e6b'
+$gameAssemblyHash = '72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309'
 $metadataHash = 'b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d'
 foreach ($document in @($readme, $installReadme)) {
     if ($document -notmatch $gameAssemblyHash -or $document -notmatch $metadataHash) {
@@ -338,7 +338,7 @@ if ($testProjects.Count -ne 1 -or
     throw 'AutoModRange manifest must declare its managed regression test project.'
 }
 
-if ($manifest.supportedSteamBuild -cne '23821227') {
+if ($manifest.supportedSteamBuild -cne '24069957') {
     throw 'AutoModRange supported Steam build changed unexpectedly.'
 }
 

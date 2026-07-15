@@ -9,10 +9,10 @@ recycle work are not widened.
 
 ## Compatibility
 
-- Plugin version: `1.0.0`
-- Supported target: Farm Together 2 Steam build `23821227`
+- Plugin version: `1.0.1`
+- Supported target: Farm Together 2 Steam build `24069957`
 - Required loader: BepInEx Unity IL2CPP `6.0.0-be.755`
-- Required `GameAssembly.dll` SHA-256: `b2abb55931959cf78bcda22a606359b3344cd952aba05de69df1fd7cbada6e6b`
+- Required `GameAssembly.dll` SHA-256: `72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309`
 - Required `global-metadata.dat` SHA-256: `b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d`
 
 Use the official

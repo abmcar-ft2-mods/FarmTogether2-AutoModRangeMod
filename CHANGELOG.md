@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- Support Farm Together 2 Steam build `24069957` with updated runtime binary fingerprints.
+
 ## 1.0.0
 
 - Initial standalone version.
