@@ -9,20 +9,21 @@ recycle work are not widened.
 
 ## Compatibility
 
-- Plugin version: `1.0.1`
-- Supported target: Farm Together 2 Steam build `24069957`
+- Plugin version: `1.0.2`
+- Supported target: Farm Together 2 Steam build `24184988`
 - Required loader: BepInEx Unity IL2CPP `6.0.0-be.755`
-- Required `GameAssembly.dll` SHA-256: `72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309`
-- Required `global-metadata.dat` SHA-256: `b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d`
+- Verified `GameAssembly.dll` SHA-256: `f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29`
+- Verified `global-metadata.dat` SHA-256: `ca87d94ee64b8a8a0ceca8f9c99b9e2226afc97bbc760a14461b673067df3320`
 
 Use the official
 [BepInEx Unity IL2CPP 6.0.0-be.755 Windows x64 build](https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.755%2B3fab71a.zip).
 The [official IL2CPP installation guide](https://docs.bepinex.dev/master/articles/user_guide/installation/unity_il2cpp.html)
 explains how to install BepInEx and complete its first run.
 
-At load time, the plugin hashes both game files. Harmony cleanup and patch activation begin only after
-both fingerprints match. If either file is missing, unreadable, or different, the runtime gate stays
-inactive and the plugin does not alter Harmony state. Other game binaries are unsupported.
+At load time, the plugin hashes both game files as a diagnostic. A missing, unreadable, or different
+fingerprint writes a warning but does not disable the plugin; API-level Harmony activation continues.
+Future game builds can still change the managed API, so the warning should be treated as a prompt to
+check `LogOutput.log` and revalidate behavior.
 
 ## Installation
 

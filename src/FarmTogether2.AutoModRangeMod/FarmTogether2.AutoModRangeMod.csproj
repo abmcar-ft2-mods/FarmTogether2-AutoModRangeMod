@@ -3,7 +3,7 @@
   <PropertyGroup>
     <AssemblyName>FarmTogether2.AutoModRangeMod</AssemblyName>
     <Product>FarmTogether2.AutoModRangeMod</Product>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <IsFarmTogether2Plugin>true</IsFarmTogether2Plugin>
     <BepInExPluginGuid>com.abmcar.farmtogether2.automodrangemod</BepInExPluginGuid>
     <BepInExPluginName>FarmTogether2.AutoModRangeMod</BepInExPluginName>

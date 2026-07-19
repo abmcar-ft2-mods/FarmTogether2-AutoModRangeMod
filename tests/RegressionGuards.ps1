@@ -62,9 +62,9 @@ foreach ($pattern in $required) {
 }
 
 $compatibilityContracts = @(
-    'SupportedSteamBuild = "24069957"',
-    '72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309',
-    'b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d',
+    'SupportedSteamBuild = "24184988"',
+    'f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29',
+    'ca87d94ee64b8a8a0ceca8f9c99b9e2226afc97bbc760a14461b673067df3320',
     'Path\.Combine\(gameRootPath, "GameAssembly\.dll"\)',
     'Path\.Combine\(gameDataPath, "il2cpp_data", "Metadata", "global-metadata\.dat"\)',
     'RuntimeCompatibilityResult Evaluate\(',
@@ -112,12 +112,14 @@ if ($deactivateRuntime -lt 0 -or $compatibilityCheck -le $deactivateRuntime -or 
 }
 $incompatibleBranch = [regex]::Match(
     $loadBody,
-    'if \(!compatibility\.IsCompatible\)\s*\{[\s\S]*?\breturn;\s*\}',
+    'if \(!compatibility\.IsCompatible\)\s*\{(?<body>[\s\S]*?)\n\s*\}\s*else',
     [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 if (-not $incompatibleBranch.Success -or
     $incompatibleBranch.Index -le $compatibilityCheck -or
-    $incompatibleBranch.Index + $incompatibleBranch.Length -ge $activatePatches) {
-    throw 'A runtime fingerprint mismatch branch and its return must both precede Harmony activation.'
+    $incompatibleBranch.Index + $incompatibleBranch.Length -ge $activatePatches -or
+    $incompatibleBranch.Groups['body'].Value -notmatch 'Log\.LogWarning' -or
+    $incompatibleBranch.Groups['body'].Value -match '\breturn;') {
+    throw 'A runtime fingerprint mismatch must warn without blocking Harmony activation.'
 }
 $beforeCompatibility = $loadBody.Substring(0, $compatibilityCheck)
 if ($beforeCompatibility -match '_harmony\.(Patch|Unpatch)' -or
@@ -289,17 +291,17 @@ if ($benchmark -notmatch 'baseline HashSet without preallocation' -or
     throw 'Benchmark labels must call the old unallocated strategy baseline and the pre-sized implementation current.'
 }
 
-$gameAssemblyHash = '72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309'
-$metadataHash = 'b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d'
+$gameAssemblyHash = 'f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29'
+$metadataHash = 'ca87d94ee64b8a8a0ceca8f9c99b9e2226afc97bbc760a14461b673067df3320'
 foreach ($document in @($readme, $installReadme)) {
     if ($document -notmatch $gameAssemblyHash -or $document -notmatch $metadataHash) {
         throw 'README and installation instructions must publish both supported binary fingerprints.'
     }
 }
-if ($readme -notmatch 'runtime gate stays\s+inactive' -or
-    $installReadme -notmatch '插件不会改动 Harmony 状态' -or
-    $changelog -notmatch 'Before any Harmony cleanup or patching') {
-    throw 'Reader-facing compatibility text must explain the fail-closed behavior before Harmony changes.'
+if ($readme -notmatch 'does not disable the plugin' -or
+    $installReadme -notmatch '不会停用整个插件' -or
+    $changelog -notmatch 'warning-only diagnostic') {
+    throw 'Reader-facing compatibility text must explain the warning-only fingerprint diagnostic.'
 }
 
 $requiredSafety = @(
@@ -338,7 +340,7 @@ if ($testProjects.Count -ne 1 -or
     throw 'AutoModRange manifest must declare its managed regression test project.'
 }
 
-if ($manifest.supportedSteamBuild -cne '24069957') {
+if ($manifest.supportedSteamBuild -cne '24184988') {
     throw 'AutoModRange supported Steam build changed unexpectedly.'
 }
 

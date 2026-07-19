@@ -1,14 +1,14 @@
-FarmTogether2.AutoModRangeMod 1.0.1 安装说明
+FarmTogether2.AutoModRangeMod 1.0.2 安装说明
 
 适用范围
 
-- 适配目标：Farm Together 2 Steam build 24069957。
+- 适配目标：Farm Together 2 Steam build 24184988。
 - 前置组件：BepInEx Unity IL2CPP 6.0.0-be.755。
-- GameAssembly.dll SHA-256：72b6e96a73b931dafaf96f2fbbb29ac5f1c4723916d5baf6d2e01ace1c703309。
-- global-metadata.dat SHA-256：b80a90c0681d404cec6f015eae9914c671297912ebf0aad7d8e27c68b7801d2d。
+- GameAssembly.dll SHA-256：f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29。
+- global-metadata.dat SHA-256：ca87d94ee64b8a8a0ceca8f9c99b9e2226afc97bbc760a14461b673067df3320。
 
-插件加载时会校验以上两个文件。两项指纹都匹配后，插件才会清理旧 Harmony patch 并安装本次 patch。
-文件缺失、无法读取或指纹不符时，插件不会改动 Harmony 状态，运行时功能也不会启用。其他游戏二进制不受支持。
+插件加载时会校验以上两个文件并记录诊断。文件缺失、无法读取或指纹不符时只会写入警告，
+不会停用整个插件；基于游戏 API 的 Harmony 功能仍会继续加载。游戏更新后仍应查看日志并重新验证实际行为。
 
 BepInEx 官方下载：
 https://builds.bepinex.dev/projects/bepinex_be/755/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.755%2B3fab71a.zip
@@ -23,7 +23,7 @@ https://docs.bepinex.dev/master/articles/user_guide/installation/unity_il2cpp.ht
 3. 新建目录：
    <Farm Together 2>/BepInEx/plugins/FarmTogether2.AutoModRangeMod/
 4. 把 FarmTogether2.AutoModRangeMod.dll 复制到该目录。
-5. 启动游戏。指纹不匹配时，BepInEx 日志会记录兼容性错误，插件保持停用。
+5. 启动游戏。指纹不匹配时，BepInEx 日志会记录兼容性警告，但插件会继续加载。
 
 默认按键
 

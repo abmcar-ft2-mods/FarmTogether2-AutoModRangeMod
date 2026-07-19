@@ -95,34 +95,29 @@ namespace FarmTogether2.AutoModRangeMod
             PatchActivation.Deactivate();
             RecentFieldTiles.Clear();
 
-            RuntimeCompatibilityResult compatibility;
             try
             {
-                compatibility = RuntimeCompatibility.VerifyCurrentGame(
+                RuntimeCompatibilityResult compatibility = RuntimeCompatibility.VerifyCurrentGame(
                     Paths.GameRootPath,
                     Paths.GameDataPath);
+
+                if (!compatibility.IsCompatible)
+                {
+                    Log.LogWarning(
+                        $"[autorange] Runtime fingerprint diagnostic: {compatibility.Message}. " +
+                        $"Expected Steam build {RuntimeCompatibility.SupportedSteamBuild}; continuing with API-level activation.");
+                }
+                else
+                {
+                    Log.LogInfo($"[autorange] Runtime compatibility check passed: {compatibility.Message}.");
+                }
             }
             catch (Exception failure)
             {
-                Log.LogError(
-                    $"[autorange] Plugin disabled before Harmony activation: runtime fingerprint check failed: " +
-                    $"{failure.GetType().Name}: {failure.Message}. Runtime callbacks remain inactive; " +
-                    "no Harmony cleanup or patches were attempted.");
-                InstanceLease.Release(this);
-                return;
+                Log.LogWarning(
+                    $"[autorange] Runtime fingerprint diagnostic was unavailable: " +
+                    $"{failure.GetType().Name}: {failure.Message}. Continuing with API-level activation.");
             }
-
-            if (!compatibility.IsCompatible)
-            {
-                Log.LogError(
-                    $"[autorange] Plugin disabled before Harmony activation: {compatibility.Message}. " +
-                    $"Expected Steam build {RuntimeCompatibility.SupportedSteamBuild}. Runtime callbacks remain inactive; " +
-                    "no Harmony cleanup or patches were attempted.");
-                InstanceLease.Release(this);
-                return;
-            }
-
-            Log.LogInfo($"[autorange] Runtime compatibility check passed: {compatibility.Message}.");
             Enabled = Config.Bind("General", "Enabled", true,
                 "Master switch for the wider auto-tractor swath.");
             AutoModeRange = Config.Bind("Range", "AutoModeRange", 1,

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2
+
+- Support Farm Together 2 Steam build `24184988` with verified runtime fingerprints.
+- Make the whole-binary fingerprint gate a warning-only diagnostic; API-level Harmony features continue loading on future fingerprints.
+
 ## 1.0.1
 
 - Support Farm Together 2 Steam build `24069957` with updated runtime binary fingerprints.
