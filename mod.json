@@ -3,7 +3,7 @@
   "id": "com.abmcar.farmtogether2.automodrangemod",
   "displayName": "FarmTogether2.AutoModRangeMod",
   "assemblyName": "FarmTogether2.AutoModRangeMod",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "project": "src/FarmTogether2.AutoModRangeMod/FarmTogether2.AutoModRangeMod.csproj",
   "testProjects": [
     "tests/FarmTogether2.AutoModRangeMod.Tests/FarmTogether2.AutoModRangeMod.Tests.csproj"
@@ -12,5 +12,5 @@
     "tests/RegressionGuards.ps1"
   ],
   "installReadme": "packaging/README_安装说明.txt",
-  "supportedSteamBuild": "24184988"
+  "supportedSteamBuild": "26706497"
 }

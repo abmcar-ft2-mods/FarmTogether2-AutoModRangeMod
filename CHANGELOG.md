@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- Support Farm Together 2 Steam build `26706497` with verified runtime fingerprints.
+- Pass `FarmTile.MoveOrRecycleMode` into `IsVehicleCompatible`. Ordinary work uses `None`; `UpdateFarmTiles` forwards the game's `None`, `Enqueue`, or `Move` value. Recycle remains the separate `isRecycle` flag and is not widened.
+
 ## 1.0.2
 
 - Support Farm Together 2 Steam build `24184988` with verified runtime fingerprints.

@@ -547,8 +547,12 @@ namespace FarmTogether2.AutoModRangeMod
 
         // Grows the work list to a fence/road-clipped square tractor swath. `range` is the half-width in both axes:
         // range=2 means at most 5x5; range=4 means at most 9x9.
+        // UpdateFarmTiles passes the game's MoveOrRecycleMode through. Ordinary work is
+        // Logic.Farm.FarmTile.MoveOrRecycleMode.None, a queued move is
+        // Logic.Farm.FarmTile.MoveOrRecycleMode.Enqueue, and a move is
+        // Logic.Farm.FarmTile.MoveOrRecycleMode.Move. Recycle stays the separate isRecycle flag.
         internal static void WidenSwath(LocalPlayer player, Il2CppSystem.Collections.Generic.List<FarmTile> tileList,
-                                        bool forMoveOrRecycle, bool isRecycle, bool extendedCompat,
+                                        Logic.Farm.FarmTile.MoveOrRecycleMode forMoveOrRecycle, bool isRecycle, bool extendedCompat,
                                         FarmItemDefinition workItemOverride = null,
                                         WorkType? workTypeOverride = null,
                                         string source = null)
@@ -1184,7 +1188,7 @@ namespace FarmTogether2.AutoModRangeMod
     internal static class UpdateFarmTiles_Patch
     {
         internal static void Postfix(LocalPlayer __instance, Il2CppSystem.Collections.Generic.List<FarmTile> __0,
-                                     bool __1, bool __2, bool __3)
+                                     Logic.Farm.FarmTile.MoveOrRecycleMode __1, bool __2, bool __3)
         {
             if (!Plugin.RuntimeActive) return;
             Plugin.WidenSwath(__instance, __0, __1, __2, __3, null, null, nameof(UpdateFarmTiles_Patch));
@@ -1199,7 +1203,7 @@ namespace FarmTogether2.AutoModRangeMod
             if (!Plugin.RuntimeActive) return;
             // The auto-tractor reuses the just-finished work list after harvest to trigger the next action.
             // That list bypasses UpdateFarmTiles, so widen it here before FarmContextualAction consumes it.
-            Plugin.WidenSwath(__instance, __1, false, false, false, null, null, nameof(ReDoAutoTractor_Patch));
+            Plugin.WidenSwath(__instance, __1, Logic.Farm.FarmTile.MoveOrRecycleMode.None, false, false, null, null, nameof(ReDoAutoTractor_Patch));
             Plugin.RetargetAutoTractorContinuation(__instance, __1, ref __0, nameof(ReDoAutoTractor_Patch));
         }
     }
@@ -1231,7 +1235,7 @@ namespace FarmTogether2.AutoModRangeMod
         {
             if (!Plugin.RuntimeActive) return;
             if (!Plugin.ShouldWidenWorkType(workType)) return;
-            Plugin.WidenSwath(player, tiles, false, false, false, definition, workType, source);
+            Plugin.WidenSwath(player, tiles, Logic.Farm.FarmTile.MoveOrRecycleMode.None, false, false, definition, workType, source);
         }
     }
 
@@ -1254,7 +1258,7 @@ namespace FarmTogether2.AutoModRangeMod
             if (player == null) return;
             try
             {
-                Plugin.WidenSwath(player, player.ContextualTiles, false, false, false, null, null, source);
+                Plugin.WidenSwath(player, player.ContextualTiles, Logic.Farm.FarmTile.MoveOrRecycleMode.None, false, false, null, null, source);
             }
             catch (Exception error)
             {
