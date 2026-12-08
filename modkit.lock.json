@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "repository": "abmcar-ft2-mods/FarmTogether2-ModKit",
-  "workflowCommit": "ca6d321a14461f784a51e36fde6cc6318d2404fe",
+  "workflowCommit": "baa2003466de996d0e247c7aa725e0d2b6ffc259",
   "packageId": "FarmTogether2.GameApi.Ref",
-  "packageVersion": "1.0.2",
-  "releaseTag": "v1.0.2",
-  "assetName": "FarmTogether2.GameApi.Ref.1.0.2.nupkg",
-  "sha256": "76e12468898cfd360bcdbeb7efb6b990d10f4b2c40da46925878d55b11093569"
+  "packageVersion": "1.0.4",
+  "releaseTag": "v1.0.4",
+  "assetName": "FarmTogether2.GameApi.Ref.1.0.4.nupkg",
+  "sha256": "1fc15826933b1ddc80a780d0c81264399de31f93db22cae0573fb0182ef863b5"
 }

@@ -27,9 +27,9 @@
       },
       "FarmTogether2.GameApi.Ref": {
         "type": "Direct",
-        "requested": "[1.0.2, )",
-        "resolved": "1.0.2",
-        "contentHash": "sfgyApuVEoyvvtsiNcUSTtnPuRWfndZz2LMx6e6c5fWMLzjBJJU6TU5xiaAiphXPtcM+Tm/H+RzJWBB6/tLckg=="
+        "requested": "[1.0.4, )",
+        "resolved": "1.0.4",
+        "contentHash": "YkEGwFEiFgvzT1YkdUCxHqhoJ63LF4ymQvUuaI5unrtAIkp+adIsP79XywJagvkOL8VRK3NFB5VVgH2bLwQOCA=="
       },
       "Samboy063.Cpp2IL.Core": {
         "type": "Direct",
