@@ -1,11 +1,11 @@
-FarmTogether2.AutoModRangeMod 1.0.2 安装说明
+FarmTogether2.AutoModRangeMod 1.0.3 安装说明
 
 适用范围
 
-- 适配目标：Farm Together 2 Steam build 24184988。
+- 适配目标：Farm Together 2 Steam build 26706497。
 - 前置组件：BepInEx Unity IL2CPP 6.0.0-be.755。
-- GameAssembly.dll SHA-256：f5a611e417f46c60371d27f999e77bcedee4fc00d6062836c9d6682d52535f29。
-- global-metadata.dat SHA-256：ca87d94ee64b8a8a0ceca8f9c99b9e2226afc97bbc760a14461b673067df3320。
+- GameAssembly.dll SHA-256：59e12cfc960591d0636584f77d2d3befa14f26a394628a16f8b117f186fa2df5。
+- global-metadata.dat SHA-256：74c9138f2a21928f0ebb20eb61fc3ea9bb7b7e5a70867af0e58cbd970294788c。
 
 插件加载时会校验以上两个文件并记录诊断。文件缺失、无法读取或指纹不符时只会写入警告，
 不会停用整个插件；基于游戏 API 的 Harmony 功能仍会继续加载。游戏更新后仍应查看日志并重新验证实际行为。
