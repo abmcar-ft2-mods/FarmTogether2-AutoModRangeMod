@@ -12,9 +12,9 @@ jobs:
   build:
     permissions:
       contents: read
-    uses: abmcar-ft2-mods/FarmTogether2-ModKit/.github/workflows/reusable-mod-build.yml@baa2003466de996d0e247c7aa725e0d2b6ffc259
+    uses: abmcar-ft2-mods/FarmTogether2-ModKit/.github/workflows/reusable-mod-build.yml@584d85151956ef573e1dab04e2ed3507f7d0490a
     with:
-      modkit-commit: baa2003466de996d0e247c7aa725e0d2b6ffc259
+      modkit-commit: 584d85151956ef573e1dab04e2ed3507f7d0490a
       game-api-mode: Hosted
       configuration: Release
       candidate-kind: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'candidate' || 'preview' }}
